@@ -58,9 +58,9 @@ const STORE_KEY = 'voice.settings';
 
 // 語言：辨識語言、確認字、拼接方式
 const LANGS = {
-  'zh-HK': { label: '廣東話', confirm: /可能\s*知道/, joiner: '' },
-  'zh-CN': { label: '普通話', confirm: /可能\s*知道/, joiner: '' },
-  'en-US': { label: 'English', confirm: /do[\s,]+you[\s,]+think[\s,]+i[\s,]+could/i, joiner: ' ' }
+  'zh-HK': { label: '廣東話', confirm: /可能[\s,，、。]*(?:知道|知到)/, joiner: '' },
+  'zh-CN': { label: '普通話', confirm: /可能[\s,，、。]*(?:知道|知到)/, joiner: '' },
+  'en-US': { label: 'English', confirm: /do[\s,]+you[\s,]+think[\s,]+(?:that[\s,]+)?i[\s,]+(?:could|can)\b(?!['’]t)/i, joiner: ' ' }
 };
 function isEn(lang) { return lang.indexOf('en') === 0; }
 
@@ -131,7 +131,7 @@ const CELEB = [
   // 10月（31）
   ["Julie Andrews","Mahatma Gandhi","Gwen Stefani","Susan Sarandon","肖戰","Le Corbusier","湯唯","Bruno Mars","John Lennon","梅艷芳",
    "金城武","Hugh Jackman","Jimin BTS","張震 演員","Friedrich Nietzsche","趙麗穎","Eminem","周迅","John Lithgow","Snoop Dogg",
-   "古天樂","Ichiro Suzuki","李安 導演","Drake rapper","Pablo Picasso","郭富城","Theodore Roosevelt","Bill Gates","阮經天","Jun Ji-hyun",
+   "古天樂","Ichiro Suzuki","李安 導演","Drake rapper","Pablo Picasso","郭富城","Theodore Roosevelt","Bill Gates","Winona Ryder","Jun Ji-hyun",
    "Selina 任家萱"],
   // 11月（30）
   ["Aishwarya Rai","Marie Antoinette","林青霞","Matthew McConaughey","Bryan Adams","Emma Stone","Marie Curie","王源 TFBOYS","Carl Sagan","周慧敏",
@@ -209,6 +209,8 @@ function parseEnDay(raw) {
 const DAYS_IN_MONTH = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 const NUM = '[0-9０-９零〇○一二兩两三四五六七八九十廿卅]+';
 const DATE_RE = new RegExp('(' + NUM + ')\\s*月\\s*(' + NUM + ')\\s*(?:日|號|号)', 'g');
+// 冇講「日／號」都計，但後面要係標點或者句尾；只會喺聽到確認字之後先用，避免數字未聽完就當完整
+const DATE_LOOSE_RE = new RegExp('(' + NUM + ')\\s*月\\s*(' + NUM + ')\\s*(?:日|號|号|(?=[,，、。]|$))', 'g');
 
 function validDate(mo, d) {
   return mo >= 1 && mo <= 12 && d >= 1 && d <= DAYS_IN_MONTH[mo - 1];
@@ -217,7 +219,7 @@ function validDate(mo, d) {
 const RANGES = {
   date: {
     label: '日子',
-    parse(text, lang) {
+    parse(text, lang, confirmed) {
       let found = null, m;
       if (isEn(lang)) {
         EN_DATE_RE.lastIndex = 0;
@@ -227,8 +229,9 @@ const RANGES = {
           if (validDate(mo, d)) found = { m: mo, d: d };
         }
       } else {
-        DATE_RE.lastIndex = 0;
-        while ((m = DATE_RE.exec(text)) !== null) {
+        const re = confirmed ? DATE_LOOSE_RE : DATE_RE;
+        re.lastIndex = 0;
+        while ((m = re.exec(text)) !== null) {
           const mo = parseNum(m[1]), d = parseNum(m[2]);
           // 日子要真實存在（2月29日都計）
           if (validDate(mo, d)) found = { m: mo, d: d };
@@ -374,21 +377,20 @@ function handleTranscript(text) {
   const parts = text.split(LANGS[settings.lang].confirm);
   let item = committed;
   for (let i = 0; i < parts.length; i++) {
-    const found = range.parse(parts[i], settings.lang);
-    if (found) item = found;
     const followedByConfirm = i < parts.length - 1;
+    const found = range.parse(parts[i], settings.lang, followedByConfirm);
+    if (found) item = found;
     if (followedByConfirm && item) { setCurrent(item); go(item); return; }
   }
   setCurrent(item);
 }
 
-// 收咪，然後即刻跳去 Google 圖片搜尋
+// 即刻跳去 Google 圖片搜尋（唔主動收咪，避免 iPhone 發出收咪提示音；離開網頁時 Safari 會自己收）
 function go(item) {
   if (redirecting) return;
   const q = RESULTS[settings.result].query(item, settings.lang);
   if (!q) return;
   redirecting = true;
-  stopRecognition();
   location.replace('https://www.google.com/search?tbm=isch&q=' + encodeURIComponent(q));
 }
 
@@ -398,10 +400,11 @@ function startRecognition() {
   if (!active || redirecting || rec) return;
   const r = new SR();
   r.lang = settings.lang; r.continuous = true; r.interimResults = true; r.maxAlternatives = 1;
-  let started = false;
-  r.onstart = () => { if (rec !== r) return; started = true; failCount = 0; setStatus('green'); };
+  let started = false, errored = false;
+  r.onstart = () => { if (rec !== r) return; started = true; if (failCount < 3) setStatus('green'); };
   r.onresult = (e) => {
     if (rec !== r || !active || redirecting) return;
+    failCount = 0; setStatus('green');
     const joiner = LANGS[settings.lang].joiner;
     let text = '';
     for (let i = 0; i < e.results.length; i++) text += (i ? joiner : '') + e.results[i][0].transcript;
@@ -409,6 +412,7 @@ function startRecognition() {
   };
   r.onerror = (e) => {
     if (rec !== r) return;
+    if (e.error !== 'no-speech') errored = true; // 靜音唔算出錯
     if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { fatal = true; setStatus('red'); }
     else if (e.error === 'audio-capture') { setStatus('red'); }
   };
@@ -417,7 +421,7 @@ function startRecognition() {
     rec = null; committed = current;
     if (!active || redirecting) return;
     if (fatal) { setStatus('red'); return; }
-    if (!started) failCount++;
+    if (!started || errored) failCount++; else failCount = 0;
     setStatus(failCount >= 3 ? 'red' : 'yellow');
     scheduleRestart();
   };
@@ -427,7 +431,9 @@ function startRecognition() {
 }
 function scheduleRestart() {
   clearTimeout(restartTimer);
-  restartTimer = setTimeout(startRecognition, failCount >= 3 ? 2000 : 250);
+  // 連續失敗 3 次後逐次加長：2、4、8、10 秒
+  const delay = failCount >= 3 ? Math.min(2000 * Math.pow(2, failCount - 3), 10000) : 250;
+  restartTimer = setTimeout(startRecognition, delay);
 }
 function stopRecognition() {
   clearTimeout(restartTimer);
